@@ -271,7 +271,54 @@ async function resolveX(u) {
 }
 
 /* ============ تيك توك ============ */
+const MICROLINK = 'https://api.microlink.io/';
+function isTikTokShort(u) {
+  const h = u.hostname.toLowerCase().replace(/^(www|m|mobile)\./, '');
+  return h === 'vm.tiktok.com' || h === 'vt.tiktok.com' || /^\/t\//i.test(u.pathname);
+}
+
+/* اللينكات المختصرة (t/ و vm و vt) بنحوّلها الأول للينك الأصلي */
+async function resolveTikTokShort(u) {
+  const api = `${MICROLINK}?url=${encodeURIComponent(u.toString())}`;
+  const r = await withTimeout(fetch(api), 15000, 'اللينك المختصر مش بيرد.');
+  if (!r.ok) return null;
+  const d = await r.json().catch(() => null);
+  const finalUrl = d && d.status === 'success' && d.data && d.data.url;
+  if (!finalUrl) return null;
+  try {
+    const fu = new URL(finalUrl);
+    const h = fu.hostname.toLowerCase().replace(/^(www|m|mobile)\./, '');
+    if (h !== 'tiktok.com' && !h.endsWith('.tiktok.com')) return null;
+    if (!/\/(video|photo)\/\d+/.test(fu.pathname)) return null;
+    fu.search = '';
+    fu.hash = '';
+    return fu;
+  } catch (e) { return null; }
+}
+
 async function resolveTikTok(u) {
+  const short = isTikTokShort(u);
+  let target = u;
+  if (short) {
+    try {
+      const resolved = await resolveTikTokShort(u);
+      if (resolved) target = resolved;
+    } catch (e) { /* نكمّل باللينك الأصلي */ }
+  }
+  try {
+    return await tikwmLookup(target);
+  } catch (e) {
+    if (!short) throw e;
+    /* محاولة أخيرة للينكات المختصرة: السيرفر الاحتياطي بيحلّها بنفسه */
+    try {
+      return await resolveCobalt(u, {});
+    } catch (e2) {
+      throw e;
+    }
+  }
+}
+
+async function tikwmLookup(u) {
   const api = `${TIKWM}?url=${encodeURIComponent(u.toString())}&hd=1`;
   const r = await withTimeout(fetch(api), 25000, 'تيك توك مش بيرد. جرّب تاني.');
   if (!r.ok) throw new Error('تيك توك مش بيرد على اللينك ده.');
