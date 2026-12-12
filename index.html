@@ -365,16 +365,17 @@ async function tikwmLookup(u) {
       note: 'من غير فيديو'
     });
     const audioDur = (x.music_info && x.music_info.duration) || x.duration || 0;
+    const vidUrl = sd || hd;
     [['first', 'أول 30 ثانية'], ['second', 'تاني 30 ثانية'], ['last', 'آخر 30 ثانية']].forEach(([seg, segLabel]) => {
       items.push({
-        ringtone: { audioUrl: audio, segment: seg, duration: audioDur },
+        ringtone: { audioUrl: audio, altAudioUrl: vidUrl, segment: seg, duration: audioDur, videoDuration: x.duration || 0 },
         filename: safeName(`tiktok_${x.id || Date.now()}_ringtone.m4r`),
         label: `نغمة ايفون (${segLabel})`,
         note: 'M4R جاهزة للنغمات'
       });
     });
     items.push({
-      ringtone: { audioUrl: audio, segment: 'custom', duration: audioDur },
+      ringtone: { audioUrl: audio, altAudioUrl: vidUrl, segment: 'custom', duration: audioDur, videoDuration: x.duration || 0 },
       filename: safeName(`tiktok_${x.id || Date.now()}_ringtone.m4r`),
       label: 'نغمة ايفون (من اختيارك)',
       note: 'حدد البداية والنهاية بالثواني'
@@ -914,61 +915,81 @@ function probeAudioDuration(arrayBuffer) {
 }
 
 // تسجيل المقطع المطلوب مباشرة من مشغّل الصوت — من غير فك تشفير الملف كله في الذاكرة
-async function recordSegmentFromElement(audioUrl, ring, onTick) {
-  if (typeof MediaRecorder === 'undefined') return null;
+// urls: جرّبهم بالترتيب (لينك الصوت، وبعده لينك الفيديو لو الصوت ماقراش — عنصر الصوت بيشغّل صوت ملف الفيديو عادي)
+// بيرجع { blob } عند النجاح أو { blob: null, reason } عند الفشل عشان الرسالة توضح المرحلة اللي وقفت
+async function recordSegmentFromElement(urls, ring, onTick, sharedCtx) {
+  if (!Array.isArray(urls)) urls = [urls];
+  if (typeof MediaRecorder === 'undefined') return { blob: null, reason: 'unsupported' };
   const AC = window.AudioContext || window.webkitAudioContext;
-  if (!AC) return null;
+  if (!AC) return { blob: null, reason: 'unsupported' };
   let mime = '';
   ['audio/mp4', 'audio/aac'].forEach(m => { if (!mime && MediaRecorder.isTypeSupported(m)) mime = m; });
-  if (!mime) return null;
-  const ctx = new AC();
-  try { await ctx.resume(); } catch (e) {}
-  const el = new Audio();
-  el.crossOrigin = 'anonymous';
-  el.preload = 'auto';
-  el.muted = true; // التشغيل الصامت مسموح من غير ضغطة، ومفيش صوت هيخرج أصلاً لأن الصوت رايح للمسجّل
-  el.src = audioUrl;
-  const loaded = await new Promise((res) => {
-    el.onloadedmetadata = () => res(true);
-    el.onerror = () => res(false);
-    setTimeout(() => res(false), 20000);
-  });
-  if (!loaded) { try { ctx.close(); } catch (e) {} return null; }
-  if (!isFinite(el.duration) || !el.duration) {
-    const got = await new Promise((res) => {
-      el.ontimeupdate = () => { if (isFinite(el.duration) && el.duration > 0) res(true); };
-      try { el.currentTime = 1e7; } catch (e) {}
-      setTimeout(() => res(isFinite(el.duration) && el.duration > 0), 5000);
-    });
-    if (!got) { try { ctx.close(); } catch (e) {} return null; }
+  if (!mime) return { blob: null, reason: 'unsupported' };
+  // بنعيد استخدام نفس الـ AudioContext الشغّال بدل ما نفتح واحد تاني بعد ما ضغطة الضغط تخلص — سفاري الايفون ممكن يرفض يشغّل كونتكست جديد من غير ضغطة، وساعتها التسجيل يطلع فاضي
+  let ctx = sharedCtx;
+  let ownCtx = false;
+  if (!ctx || ctx.state === 'closed') { ctx = new AC(); ownCtx = true; }
+  try { await Promise.race([ctx.resume(), new Promise((r) => setTimeout(r, 1500))]); } catch (e) {}
+  let reason = 'load';
+  try {
+    for (let ui = 0; ui < urls.length; ui++) {
+      const el = new Audio();
+      el.crossOrigin = 'anonymous';
+      el.preload = 'auto';
+      el.muted = true; // التشغيل الصامت مسموح من غير ضغطة، ومفيش صوت هيخرج أصلاً لأن الصوت رايح للمسجّل
+      el.src = urls[ui];
+      const loaded = await new Promise((res) => {
+        el.onloadedmetadata = () => res(true);
+        el.onerror = () => res(false);
+        setTimeout(() => res(false), 20000);
+      });
+      if (!loaded) continue;
+      if (!isFinite(el.duration) || !el.duration) {
+        const got = await new Promise((res) => {
+          el.ontimeupdate = () => { if (isFinite(el.duration) && el.duration > 0) res(true); };
+          try { el.currentTime = 1e7; } catch (e) {}
+          setTimeout(() => res(isFinite(el.duration) && el.duration > 0), 5000);
+        });
+        if (!got) continue;
+      }
+      const seg = computeSegment(el.duration, RING_SECONDS, ring);
+      const dest = ctx.createMediaStreamDestination();
+      const srcNode = ctx.createMediaElementSource(el);
+      srcNode.connect(dest);
+      // لو البداية صفر مفيش داعي للسييك — كان بيستنى ٦ ثواني على الفاضي
+      if (seg.startSec > 0.01) {
+        el.currentTime = seg.startSec;
+        await new Promise((res) => { el.onseeked = res; setTimeout(res, 6000); });
+      }
+      reason = 'play';
+      try { await el.play(); } catch (e) { try { srcNode.disconnect(); } catch (e2) {} continue; }
+      let rec;
+      try { rec = new MediaRecorder(dest.stream, { mimeType: mime }); }
+      catch (e) { try { el.pause(); } catch (e2) {} try { srcNode.disconnect(); } catch (e2) {} reason = 'unsupported'; break; }
+      const chunks = [];
+      rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+      const stopped = new Promise((res) => { rec.onstop = res; });
+      rec.start(500);
+      const ms = seg.takeSec * 1000;
+      const t0 = Date.now();
+      await new Promise((res) => {
+        const iv = setInterval(() => {
+          if (onTick) onTick(Math.min(100, ((Date.now() - t0) / ms) * 100));
+          if (Date.now() - t0 >= ms + 200 || el.ended) { clearInterval(iv); res(); }
+        }, 200);
+      });
+      try { el.pause(); } catch (e) {}
+      try { rec.stop(); } catch (e) {}
+      await Promise.race([stopped, new Promise((res) => setTimeout(res, 3000))]);
+      try { srcNode.disconnect(); } catch (e) {}
+      const blob = new Blob(chunks, { type: mime.split(';')[0] });
+      if (blob.size) return { blob, reason: null };
+      reason = 'empty';
+    }
+    return { blob: null, reason };
+  } finally {
+    if (ownCtx) { try { ctx.close(); } catch (e) {} }
   }
-  const seg = computeSegment(el.duration, RING_SECONDS, ring);
-  const dest = ctx.createMediaStreamDestination();
-  const srcNode = ctx.createMediaElementSource(el);
-  srcNode.connect(dest);
-  const rec = new MediaRecorder(dest.stream, { mimeType: mime });
-  const chunks = [];
-  rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
-  const stopped = new Promise((res) => { rec.onstop = res; });
-  el.currentTime = seg.startSec;
-  await new Promise((res) => { el.onseeked = res; setTimeout(res, 6000); });
-  rec.start(500);
-  try { await el.play(); } catch (e) { try { ctx.close(); } catch (e2) {} return null; }
-  const ms = seg.takeSec * 1000;
-  const t0 = Date.now();
-  await new Promise((res) => {
-    const iv = setInterval(() => {
-      if (onTick) onTick(Math.min(100, ((Date.now() - t0) / ms) * 100));
-      if (Date.now() - t0 >= ms + 200 || el.ended) { clearInterval(iv); res(); }
-    }, 200);
-  });
-  try { el.pause(); } catch (e) {}
-  try { rec.stop(); } catch (e) {}
-  await stopped;
-  try { srcNode.disconnect(); } catch (e) {}
-  try { ctx.close(); } catch (e) {}
-  const blob = new Blob(chunks, { type: mime.split(';')[0] });
-  return blob.size ? blob : null;
 }
 
 async function encodeAacWebCodecs(buf) {
@@ -1034,7 +1055,11 @@ function encodeAacMediaRecorder(ctx, buf, onTick) {
     const chunks = [];
     rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
     rec.onerror = () => reject(new Error('التسجيل فشل.'));
-    rec.onstop = () => resolve(new Blob(chunks, { type: mime }));
+    rec.onstop = () => {
+      const b = new Blob(chunks, { type: mime });
+      // ملف فاضي (بيحصل أحياناً على الايفون لما الكونتكست مش شغّال) = فشل، ننزل للحل اللي بعده بدل ما نحفظ ملف بايظ
+      resolve(b.size ? b : null);
+    };
     rec.start();
     src.start();
     const ms = buf.duration * 1000;
@@ -1054,6 +1079,7 @@ async function makeRingtone(item, btn) {
   const old = btn.textContent;
   btn.disabled = true;
   btn.textContent = 'بيتجهّز…';
+  let ctx = null;
   try {
     setHint('بنجيب الصوت…', '');
     let audioUrl = item.ringtone.audioUrl;
@@ -1061,36 +1087,53 @@ async function makeRingtone(item, btn) {
       const d = await resolveCobalt(new URL(item.ringtone.cobaltSrc), { quality: 'max', audio: true });
       audioUrl = d.items[0].url;
     }
-    const arr = await fetchArrayBufferWithProgress(audioUrl, (p) => setHint('بنحمّل الصوت… ' + Math.round(p) + '٪', ''));
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) throw new Error('المتصفح ده مش بيدعم تحويل النغمات.');
-    const ctx = new AC();
-    if (ctx.state === 'suspended') { try { await ctx.resume(); } catch (e) {} }
+    ctx = new AC();
+    // من غير ضغطة حديثة resume() ممكن يعلّق للأبد — نديله مهلة ونكمّل، والمسجّل هيقف لو الكونتكست فضّل مقفول
+    if (ctx.state === 'suspended') { try { await Promise.race([ctx.resume(), new Promise((r) => setTimeout(r, 1500))]); } catch (e) {} }
+
+    // مصادر الصوت بالترتيب: لينك الصوت، وبعده لينك الفيديو نفسه (فك تشفير صوت الفيديو بيمشي عادي — الـ MP4 فيه تراك صوت)
+    const sources = [audioUrl];
+    if (item.ringtone.altAudioUrl && item.ringtone.altAudioUrl !== audioUrl) sources.push(item.ringtone.altAudioUrl);
 
     // فك التشفير على الجزء المطلوب بس من الملف: فك ملف صوت طويل كامل (الصوت ده 5+ دقائق ≈ 110 ميجا بعد الفك) بيقع على موبايلات كتير، خصوصاً سفاري على الايفون
-    let durSec = (item.ringtone && item.ringtone.duration) || 0;
-    if (!durSec) durSec = await probeAudioDuration(arr.slice(0));
-    let decoded = null, baseSec = 0;
-    if (durSec && durSec > 40) {
-      const seg = computeSegment(durSec, RING_SECONDS, item.ringtone);
-      const rate = arr.byteLength / durSec;
-      const margin = 8;
-      const from = Math.max(0, Math.floor((seg.startSec - (seg.startSec > 0 ? margin : 0)) * rate));
-      const to = Math.min(arr.byteLength, Math.ceil((seg.startSec + seg.takeSec + margin) * rate));
-      if (to - from < arr.byteLength && to - from > 1000) {
-        try {
-          decoded = await ctx.decodeAudioData(arr.slice(from, to));
-          baseSec = from / rate;
-        } catch (e) { decoded = null; }
+    let decoded = null, baseSec = 0, firstFetchErr = null, fetchedAny = false;
+    for (let si = 0; si < sources.length && !decoded; si++) {
+      if (si > 0) setHint('الصوت الأساسي ماقراش، بنجرب مصدر تاني…', '');
+      let arr;
+      try {
+        arr = await fetchArrayBufferWithProgress(sources[si], (p) => setHint('بنحمّل الصوت… ' + Math.round(p) + '٪', ''));
+        fetchedAny = true;
+      } catch (e) {
+        if (!firstFetchErr) firstFetchErr = e;
+        continue;
+      }
+      let durSec = ((si > 0 && item.ringtone.videoDuration) ? item.ringtone.videoDuration : item.ringtone.duration) || 0;
+      if (!durSec) durSec = await probeAudioDuration(arr.slice(0));
+      if (durSec && durSec > 40) {
+        const seg = computeSegment(durSec, RING_SECONDS, item.ringtone);
+        const rate = arr.byteLength / durSec;
+        const margin = 8;
+        const from = Math.max(0, Math.floor((seg.startSec - (seg.startSec > 0 ? margin : 0)) * rate));
+        const to = Math.min(arr.byteLength, Math.ceil((seg.startSec + seg.takeSec + margin) * rate));
+        if (to - from < arr.byteLength && to - from > 1000) {
+          try {
+            decoded = await ctx.decodeAudioData(arr.slice(from, to));
+            baseSec = from / rate;
+          } catch (e) { decoded = null; }
+        }
+      }
+      if (!decoded) {
+        try { decoded = await ctx.decodeAudioData(arr.slice(0)); baseSec = 0; }
+        catch (e) { decoded = null; }
       }
     }
-    if (!decoded) {
-      try { decoded = await ctx.decodeAudioData(arr.slice(0)); baseSec = 0; }
-      catch (e) { decoded = null; }
-    }
+    if (!decoded && !fetchedAny && firstFetchErr) throw firstFetchErr;
 
-    let blob = null;
+    let blob = null, stage = 'source';
     if (decoded) {
+      stage = 'encode';
       const trimmed = trimBuffer(ctx, decoded, RING_SECONDS, item.ringtone, baseSec);
       setHint('بنحوّلها لنغمة…', '');
       blob = await encodeAacWebCodecs(trimmed);
@@ -1101,9 +1144,14 @@ async function makeRingtone(item, btn) {
     }
     if (!blob) {
       // آخر حل: سجّل المقطع من مشغّل الصوت مباشرة من غير فك تشفير الملف كله
-      blob = await recordSegmentFromElement(audioUrl, item.ringtone, (p) => setHint('بنسجّل النغمة… ' + Math.round(p) + '٪', ''));
+      const lr = await recordSegmentFromElement(sources, item.ringtone, (p) => setHint('بنسجّل النغمة… ' + Math.round(p) + '٪', ''), ctx);
+      if (lr && lr.blob) blob = lr.blob;
+      else if (stage === 'source' && (!lr || lr.reason !== 'load')) stage = 'record';
     }
-    if (!blob) throw new Error('المتصفح ده مش بيقدر يعمل ملف نغمة. حمّل الصوت MP3 بدلها.');
+    if (!blob) {
+      if (stage === 'source') throw new Error('مش قادر أوصل لصوت الفيديو ده من على الموبايل ده. حمّل الصوت MP3 من اللينك اللي فوق وقصّه في جراج باند.');
+      throw new Error('المتصفح ده مش بيقدر يعمل ملف نغمة. حمّل الصوت MP3 بدلها.');
+    }
 
     const segSuffix = item.ringtone.segment === 'second' ? '_30-60' : (item.ringtone.segment === 'last' ? '_last30' : (item.ringtone.segment === 'custom' ? '_custom' : '_first30'));
     const fname = safeName((item.filename || 'ringtone.m4r').replace(/\.[a-z0-9]+$/i, '') + segSuffix + '.m4r', 'ringtone.m4r');
@@ -1123,6 +1171,8 @@ async function makeRingtone(item, btn) {
   } catch (e) {
     setHint(e && e.message ? e.message : 'النغمة ماتعملتش. جرّب تاني.', 'err');
   } finally {
+    // نقفل الكونتكست — الايفون بيحط حد للكونتكستات المفتوحة، وتركها مفتوحة يعطّل المحاولات اللي بعدها
+    if (ctx) { try { ctx.close(); } catch (e) {} }
     btn.disabled = false;
     btn.textContent = old;
   }
