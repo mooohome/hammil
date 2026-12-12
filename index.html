@@ -364,16 +364,17 @@ async function tikwmLookup(u) {
       label: 'الصوت بس (MP3)',
       note: 'من غير فيديو'
     });
+    const audioDur = (x.music_info && x.music_info.duration) || x.duration || 0;
     [['first', 'أول 30 ثانية'], ['second', 'تاني 30 ثانية'], ['last', 'آخر 30 ثانية']].forEach(([seg, segLabel]) => {
       items.push({
-        ringtone: { audioUrl: audio, segment: seg },
+        ringtone: { audioUrl: audio, segment: seg, duration: audioDur },
         filename: safeName(`tiktok_${x.id || Date.now()}_ringtone.m4r`),
         label: `نغمة ايفون (${segLabel})`,
         note: 'M4R جاهزة للنغمات'
       });
     });
     items.push({
-      ringtone: { audioUrl: audio, segment: 'custom' },
+      ringtone: { audioUrl: audio, segment: 'custom', duration: audioDur },
       filename: safeName(`tiktok_${x.id || Date.now()}_ringtone.m4r`),
       label: 'نغمة ايفون (من اختيارك)',
       note: 'حدد البداية والنهاية بالثواني'
@@ -860,22 +861,114 @@ async function fetchArrayBufferWithProgress(url, onPct) {
   return resp.arrayBuffer();
 }
 
-function trimBuffer(ctx, buf, seconds, ring) {
-  const ch = Math.min(2, buf.numberOfChannels);
-  const dur = buf.duration;
+function computeSegment(dur, seconds, ring) {
   const segment = ring && ring.segment;
   let startSec = 0, takeSec = seconds;
   if (segment === 'second') startSec = dur > seconds + 5 ? seconds : 0;
   if (segment === 'last') startSec = Math.max(0, dur - seconds);
   if (segment === 'custom') {
     startSec = Math.min(ring.customStart || 0, Math.max(0, dur - 1));
-    takeSec = Math.min(ring.customEnd ? ring.customEnd - startSec : seconds, dur - startSec, seconds);
+    takeSec = ring.customEnd ? ring.customEnd - startSec : seconds;
   }
+  startSec = Math.min(Math.max(0, startSec), Math.max(0, dur - 1));
+  takeSec = Math.max(1, Math.min(takeSec, dur - startSec, seconds));
+  return { startSec, takeSec };
+}
+
+function trimBuffer(ctx, buf, seconds, ring, baseSec) {
+  const ch = Math.min(2, buf.numberOfChannels);
+  const seg = computeSegment((baseSec || 0) + buf.duration, seconds, ring);
+  let startSec = seg.startSec - (baseSec || 0);
+  let takeSec = seg.takeSec;
+  startSec = Math.min(Math.max(0, startSec), Math.max(0, buf.duration - 0.05));
+  takeSec = Math.max(0.05, Math.min(takeSec, buf.duration - startSec));
   const start = Math.floor(startSec * buf.sampleRate);
-  const len = Math.min(buf.length - start, Math.floor(takeSec * buf.sampleRate));
+  const len = Math.max(1, Math.min(buf.length - start, Math.floor(takeSec * buf.sampleRate)));
   const out = ctx.createBuffer(ch, len, buf.sampleRate);
   for (let c = 0; c < ch; c++) out.getChannelData(c).set(buf.getChannelData(c).subarray(start, start + len));
   return out;
+}
+
+function probeAudioDuration(arrayBuffer) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const url = URL.createObjectURL(new Blob([arrayBuffer]));
+    const finish = (v) => {
+      if (settled) return;
+      settled = true;
+      try { URL.revokeObjectURL(url); } catch (e) {}
+      resolve(v);
+    };
+    const el = new Audio();
+    el.preload = 'metadata';
+    el.onloadedmetadata = () => {
+      if (isFinite(el.duration) && el.duration > 0) { finish(el.duration); return; }
+      el.ontimeupdate = () => { if (isFinite(el.duration) && el.duration > 0) finish(el.duration); };
+      try { el.currentTime = 1e7; } catch (e) {}
+      setTimeout(() => finish(isFinite(el.duration) && el.duration > 0 ? el.duration : 0), 4000);
+    };
+    el.onerror = () => finish(0);
+    setTimeout(() => finish(0), 10000);
+    el.src = url;
+  });
+}
+
+// تسجيل المقطع المطلوب مباشرة من مشغّل الصوت — من غير فك تشفير الملف كله في الذاكرة
+async function recordSegmentFromElement(audioUrl, ring, onTick) {
+  if (typeof MediaRecorder === 'undefined') return null;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return null;
+  let mime = '';
+  ['audio/mp4', 'audio/aac'].forEach(m => { if (!mime && MediaRecorder.isTypeSupported(m)) mime = m; });
+  if (!mime) return null;
+  const ctx = new AC();
+  try { await ctx.resume(); } catch (e) {}
+  const el = new Audio();
+  el.crossOrigin = 'anonymous';
+  el.preload = 'auto';
+  el.muted = true; // التشغيل الصامت مسموح من غير ضغطة، ومفيش صوت هيخرج أصلاً لأن الصوت رايح للمسجّل
+  el.src = audioUrl;
+  const loaded = await new Promise((res) => {
+    el.onloadedmetadata = () => res(true);
+    el.onerror = () => res(false);
+    setTimeout(() => res(false), 20000);
+  });
+  if (!loaded) { try { ctx.close(); } catch (e) {} return null; }
+  if (!isFinite(el.duration) || !el.duration) {
+    const got = await new Promise((res) => {
+      el.ontimeupdate = () => { if (isFinite(el.duration) && el.duration > 0) res(true); };
+      try { el.currentTime = 1e7; } catch (e) {}
+      setTimeout(() => res(isFinite(el.duration) && el.duration > 0), 5000);
+    });
+    if (!got) { try { ctx.close(); } catch (e) {} return null; }
+  }
+  const seg = computeSegment(el.duration, RING_SECONDS, ring);
+  const dest = ctx.createMediaStreamDestination();
+  const srcNode = ctx.createMediaElementSource(el);
+  srcNode.connect(dest);
+  const rec = new MediaRecorder(dest.stream, { mimeType: mime });
+  const chunks = [];
+  rec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+  const stopped = new Promise((res) => { rec.onstop = res; });
+  el.currentTime = seg.startSec;
+  await new Promise((res) => { el.onseeked = res; setTimeout(res, 6000); });
+  rec.start(500);
+  try { await el.play(); } catch (e) { try { ctx.close(); } catch (e2) {} return null; }
+  const ms = seg.takeSec * 1000;
+  const t0 = Date.now();
+  await new Promise((res) => {
+    const iv = setInterval(() => {
+      if (onTick) onTick(Math.min(100, ((Date.now() - t0) / ms) * 100));
+      if (Date.now() - t0 >= ms + 200 || el.ended) { clearInterval(iv); res(); }
+    }, 200);
+  });
+  try { el.pause(); } catch (e) {}
+  try { rec.stop(); } catch (e) {}
+  await stopped;
+  try { srcNode.disconnect(); } catch (e) {}
+  try { ctx.close(); } catch (e) {}
+  const blob = new Blob(chunks, { type: mime.split(';')[0] });
+  return blob.size ? blob : null;
 }
 
 async function encodeAacWebCodecs(buf) {
@@ -973,16 +1066,42 @@ async function makeRingtone(item, btn) {
     if (!AC) throw new Error('المتصفح ده مش بيدعم تحويل النغمات.');
     const ctx = new AC();
     if (ctx.state === 'suspended') { try { await ctx.resume(); } catch (e) {} }
-    let decoded;
-    try { decoded = await ctx.decodeAudioData(arr.slice(0)); }
-    catch (e) { throw new Error('مش قادر أفك الصوت ده. جرّب تحميله MP3 بدلها.'); }
-    const trimmed = trimBuffer(ctx, decoded, RING_SECONDS, item.ringtone);
 
-    setHint('بنحوّلها لنغمة…', '');
-    let blob = await encodeAacWebCodecs(trimmed);
+    // فك التشفير على الجزء المطلوب بس من الملف: فك ملف صوت طويل كامل (الصوت ده 5+ دقائق ≈ 110 ميجا بعد الفك) بيقع على موبايلات كتير، خصوصاً سفاري على الايفون
+    let durSec = (item.ringtone && item.ringtone.duration) || 0;
+    if (!durSec) durSec = await probeAudioDuration(arr.slice(0));
+    let decoded = null, baseSec = 0;
+    if (durSec && durSec > 40) {
+      const seg = computeSegment(durSec, RING_SECONDS, item.ringtone);
+      const rate = arr.byteLength / durSec;
+      const margin = 8;
+      const from = Math.max(0, Math.floor((seg.startSec - (seg.startSec > 0 ? margin : 0)) * rate));
+      const to = Math.min(arr.byteLength, Math.ceil((seg.startSec + seg.takeSec + margin) * rate));
+      if (to - from < arr.byteLength && to - from > 1000) {
+        try {
+          decoded = await ctx.decodeAudioData(arr.slice(from, to));
+          baseSec = from / rate;
+        } catch (e) { decoded = null; }
+      }
+    }
+    if (!decoded) {
+      try { decoded = await ctx.decodeAudioData(arr.slice(0)); baseSec = 0; }
+      catch (e) { decoded = null; }
+    }
+
+    let blob = null;
+    if (decoded) {
+      const trimmed = trimBuffer(ctx, decoded, RING_SECONDS, item.ringtone, baseSec);
+      setHint('بنحوّلها لنغمة…', '');
+      blob = await encodeAacWebCodecs(trimmed);
+      if (!blob) {
+        setHint('بنسجّل النغمة (هتاخد ' + Math.round(trimmed.duration) + ' ثانية)…', '');
+        blob = await encodeAacMediaRecorder(ctx, trimmed, (p) => setHint('بنسجّل النغمة… ' + Math.round(p) + '٪', ''));
+      }
+    }
     if (!blob) {
-      setHint('بنسجّل النغمة (هتاخد ' + Math.round(trimmed.duration) + ' ثانية)…', '');
-      blob = await encodeAacMediaRecorder(ctx, trimmed, (p) => setHint('بنسجّل النغمة… ' + Math.round(p) + '٪', ''));
+      // آخر حل: سجّل المقطع من مشغّل الصوت مباشرة من غير فك تشفير الملف كله
+      blob = await recordSegmentFromElement(audioUrl, item.ringtone, (p) => setHint('بنسجّل النغمة… ' + Math.round(p) + '٪', ''));
     }
     if (!blob) throw new Error('المتصفح ده مش بيقدر يعمل ملف نغمة. حمّل الصوت MP3 بدلها.');
 
