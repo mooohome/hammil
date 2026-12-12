@@ -901,6 +901,15 @@ function downloadBlob(blob, filename) {
 // واتساب على الايفون بيرفض الملفات الصوتية من قائمة المشاركة، فبنبعت الصوت كمستند عادي (من غير نوع صوتي) عشان يقبله — والحفظ بيفضل بالنوع الصحيح
 async function sharePrepared(blob, name, type) {
   if (!navigator.share) return 'unsupported';
+  // النغمات .m4r: الايفون مش بيدعم مشاركتها من سفاري (canShare بيرفضها)، فبترجع unsupported وتتنزّل تلقائيًا زي ما كان بيحصل — من غير ما نفرض قائمة مشاركة
+  if (/\.m4r$/i.test(name)) {
+    const f = new File([blob], name, { type: type || 'audio/mp4' });
+    if (navigator.canShare && navigator.canShare({ files: [f] })) {
+      try { await navigator.share({ files: [f], title: f.name }); return 'shared'; }
+      catch (e) { if (e && e.name === 'AbortError') return 'aborted'; }
+    }
+    return 'unsupported';
+  }
   const candidates = [];
   const isAudio = /^audio\//.test(type || '');
   if (isAudio) candidates.push({ file: new File([blob], name, { type: 'application/octet-stream' }), force: true });
