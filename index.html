@@ -755,13 +755,13 @@ async function switchQuality(data, quality, audio, qbar) {
 }
 
 function showProgress(row, pct) {
-  let bar = row.parentElement.querySelector('.bar[data-for="' + row.dataset.k + '"]');
+  let bar = row._bar;
   if (!bar) {
     bar = document.createElement('div');
     bar.className = 'bar';
-    bar.dataset.for = row.dataset.k || '';
     bar.innerHTML = '<i></i>';
     row.after(bar);
+    row._bar = bar;
   }
   bar.classList.remove('hidden');
   bar.firstElementChild.style.width = Math.max(2, Math.min(100, pct)) + '%';
