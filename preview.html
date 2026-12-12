@@ -902,14 +902,17 @@ function downloadBlob(blob, filename) {
 /* ============ المشاركة المباشرة ============ */
 // بيشارك الملف نفسه (واتساب وغيره) من غير ما يتحفظ الأول؛ لو المشاركة مش متاحة بينزل للحفظ العادي
 async function sharePrepared(blob, name, type) {
-  const files = [new File([blob], name, { type: type || 'application/octet-stream' })];
-  // بعض الأجهزة مش بتعرف امتداد النغمة .m4r في المشاركة: جرّب نفس الملف كصوت .m4a
-  if (/\.m4r$/i.test(name)) files.push(new File([blob], name.replace(/\.m4r$/i, '.m4a'), { type: 'audio/mp4' }));
-  for (const f of files) {
-    if (navigator.canShare && navigator.canShare({ files: [f] })) {
-      try { await navigator.share({ files: [f], title: f.name }); return 'shared'; }
-      catch (e) { if (e && e.name === 'AbortError') return 'aborted'; return 'error'; }
-    }
+  if (!navigator.share) return 'unsupported';
+  const candidates = [];
+  const isAudio = /^audio\//.test(type || '');
+  if (isAudio) candidates.push({ file: new File([blob], name, { type: 'application/octet-stream' }), force: true });
+  candidates.push({ file: new File([blob], name, { type: type || 'application/octet-stream' }) });
+  // بعض الأجهزة مش بتعرف امتداد النغمة .m4r في المشاركة: جرّب نفس الملف باسم .m4a
+  if (/\.m4r$/i.test(name)) candidates.push({ file: new File([blob], name.replace(/\.m4r$/i, '.m4a'), { type: 'application/octet-stream' }), force: true });
+  for (const c of candidates) {
+    if (!c.force && navigator.canShare && !navigator.canShare({ files: [c.file] })) continue;
+    try { await navigator.share({ files: [c.file], title: c.file.name }); return 'shared'; }
+    catch (e) { if (e && e.name === 'AbortError') return 'aborted'; }
   }
   return 'unsupported';
 }
