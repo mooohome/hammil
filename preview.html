@@ -904,6 +904,15 @@ function downloadBlob(blob, filename) {
 // بيشارك الملف نفسه (واتساب وغيره) من غير ما يتحفظ الأول؛ لو المشاركة مش متاحة بينزل للحفظ العادي
 async function sharePrepared(blob, name, type) {
   if (!navigator.share) return 'unsupported';
+  // النغمات .m4r: الايفون مش بيدعم مشاركتها من سفاري (canShare بيرفضها)، فبترجع unsupported وتتنزّل تلقائيًا زي ما كان بيحصل — من غير ما نفرض قائمة مشاركة
+  if (/\.m4r$/i.test(name)) {
+    const f = new File([blob], name, { type: type || 'audio/mp4' });
+    if (navigator.canShare && navigator.canShare({ files: [f] })) {
+      try { await navigator.share({ files: [f], title: f.name }); return 'shared'; }
+      catch (e) { if (e && e.name === 'AbortError') return 'aborted'; }
+    }
+    return 'unsupported';
+  }
   const candidates = [];
   const isAudio = /^audio\//.test(type || '');
   if (isAudio) candidates.push({ file: new File([blob], name, { type: 'application/octet-stream' }), force: true });
@@ -933,6 +942,11 @@ function showPreparedActions(btn, blob, name, type, kind) {
   pair.appendChild(shareBtn);
   pair.appendChild(saveBtn);
   btn.replaceWith(pair);
+  // على الايفون: النغمة بتتنزّل لوحدها في الملفات من غير قائمة مشاركة (قائمة سفاري مفيهاش «استخدام كنغمة» أصلاً)
+  if (IS_IOS && kind === 'ringtone') {
+    downloadBlob(blob, name);
+    setHint('النغمة اتحفظت في التنزيلات تلقائيًا. من تطبيق الملفات: دوس عليها ← مشاركة ← «استخدام كنغمة».', 'ok');
+  }
   // على الايفون: واتساب بيرفض الصوت من قائمة المشاركة — وضّحله الطريق الشغّال جنب الأزرار
   if (IS_IOS && (kind === 'audio' || kind === 'ringtone')) {
     const row = pair.parentElement;
