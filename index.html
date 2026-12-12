@@ -368,14 +368,14 @@ async function tikwmLookup(u) {
     const vidUrl = sd || hd;
     [['first', 'أول 30 ثانية'], ['second', 'تاني 30 ثانية'], ['last', 'آخر 30 ثانية']].forEach(([seg, segLabel]) => {
       items.push({
-        ringtone: { audioUrl: audio, altAudioUrl: vidUrl, segment: seg, duration: audioDur, videoDuration: x.duration || 0 },
+        ringtone: { audioUrl: audio, altAudioUrl: vidUrl, cobaltSrc: u.toString(), segment: seg, duration: audioDur, videoDuration: x.duration || 0 },
         filename: safeName(`tiktok_${x.id || Date.now()}_ringtone.m4r`),
         label: `نغمة ايفون (${segLabel})`,
         note: 'M4R جاهزة للنغمات'
       });
     });
     items.push({
-      ringtone: { audioUrl: audio, altAudioUrl: vidUrl, segment: 'custom', duration: audioDur, videoDuration: x.duration || 0 },
+      ringtone: { audioUrl: audio, altAudioUrl: vidUrl, cobaltSrc: u.toString(), segment: 'custom', duration: audioDur, videoDuration: x.duration || 0 },
       filename: safeName(`tiktok_${x.id || Date.now()}_ringtone.m4r`),
       label: 'نغمة ايفون (من اختيارك)',
       note: 'حدد البداية والنهاية بالثواني'
@@ -1094,13 +1094,41 @@ async function makeRingtone(item, btn) {
     if (ctx.state === 'suspended') { try { await Promise.race([ctx.resume(), new Promise((r) => setTimeout(r, 1500))]); } catch (e) {} }
 
     // مصادر الصوت بالترتيب: لينك الصوت، وبعده لينك الفيديو نفسه (فك تشفير صوت الفيديو بيمشي عادي — الـ MP4 فيه تراك صوت)
+    // srcVideoLen[i] = المصدر ده طوله طول الفيديو (مش طول الموسيقى)، عشان حساب المقطع يستخدم مدة الفيديو
     const sources = [audioUrl];
-    if (item.ringtone.altAudioUrl && item.ringtone.altAudioUrl !== audioUrl) sources.push(item.ringtone.altAudioUrl);
+    const srcVideoLen = [false];
+    if (item.ringtone.altAudioUrl && item.ringtone.altAudioUrl !== audioUrl) { sources.push(item.ringtone.altAudioUrl); srcVideoLen.push(true); }
+
+    // لو شبكة الموبايل حاجبة سيرفرات المحتوى المباشرة: نجيب الصوت من نفس النفق اللي بيحمّل الفيديو (كوبالت بيمرّر الملف من سيرفره)
+    // بنحلّها بشكل كسول بعد ما المصادر المباشرة تفشل، عشان منضيفش طلبين زيادة لما الدنيا شغالة
+    let tunnelAudioUrl = null, tunnelVideoUrl = null, tunnelsResolved = false;
+    const resolveTunnels = async () => {
+      if (tunnelsResolved) return;
+      tunnelsResolved = true;
+      if (!item.ringtone.cobaltSrc) return;
+      try {
+        const d = await resolveCobalt(new URL(item.ringtone.cobaltSrc), { quality: 'max', audio: true });
+        if (d && d.items && d.items[0] && d.items[0].url) tunnelAudioUrl = d.items[0].url;
+      } catch (e) {}
+      try {
+        const d = await resolveCobalt(new URL(item.ringtone.cobaltSrc), { quality: '360' });
+        if (d && d.items && d.items[0] && d.items[0].url) tunnelVideoUrl = d.items[0].url;
+      } catch (e) {}
+    };
 
     // فك التشفير على الجزء المطلوب بس من الملف: فك ملف صوت طويل كامل (الصوت ده 5+ دقائق ≈ 110 ميجا بعد الفك) بيقع على موبايلات كتير، خصوصاً سفاري على الايفون
-    let decoded = null, baseSec = 0, firstFetchErr = null, fetchedAny = false;
-    for (let si = 0; si < sources.length && !decoded; si++) {
-      if (si > 0) setHint('الصوت الأساسي ماقراش، بنجرب مصدر تاني…', '');
+    let decoded = null, baseSec = 0, firstFetchErr = null, fetchedAny = false, tunnelsAdded = false;
+    for (let si = 0; !decoded; si++) {
+      if (si >= sources.length) {
+        // المصادر المباشرة خلصت من غير نتيجة: ضيف مصادر النفق (نفس طريق تحميل الفيديو الشغّال) مرة واحدة وكمّل عليهم
+        if (tunnelsAdded) break;
+        tunnelsAdded = true;
+        await resolveTunnels();
+        if (tunnelAudioUrl && !sources.includes(tunnelAudioUrl)) { sources.push(tunnelAudioUrl); srcVideoLen.push(true); }
+        if (tunnelVideoUrl && !sources.includes(tunnelVideoUrl)) { sources.push(tunnelVideoUrl); srcVideoLen.push(true); }
+        if (si >= sources.length) break;
+        setHint('بنجيب الصوت من السيرفر…', '');
+      } else if (si > 0) setHint('الصوت الأساسي ماقراش، بنجرب مصدر تاني…', '');
       let arr;
       try {
         arr = await fetchArrayBufferWithProgress(sources[si], (p) => setHint('بنحمّل الصوت… ' + Math.round(p) + '٪', ''));
@@ -1109,7 +1137,7 @@ async function makeRingtone(item, btn) {
         if (!firstFetchErr) firstFetchErr = e;
         continue;
       }
-      let durSec = ((si > 0 && item.ringtone.videoDuration) ? item.ringtone.videoDuration : item.ringtone.duration) || 0;
+      let durSec = ((srcVideoLen[si] && item.ringtone.videoDuration) ? item.ringtone.videoDuration : item.ringtone.duration) || 0;
       if (!durSec) durSec = await probeAudioDuration(arr.slice(0));
       if (durSec && durSec > 40) {
         const seg = computeSegment(durSec, RING_SECONDS, item.ringtone);
