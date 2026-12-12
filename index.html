@@ -151,7 +151,7 @@ details p{margin:8px 0;line-height:1.7}
       <button id="pasteBtn" class="ghost" type="button" aria-label="الصق من الحافظة">الصق</button>
     </div>
     <button id="goBtn" class="primary" type="button">هات الفيديو</button>
-    <p id="hint" class="hint" role="status" aria-live="polite">بيشتغل مع تيك توك وإكس وإنستجرام ومئات المواقع التانية.</p>
+    <p id="hint" class="hint" role="status" aria-live="polite">بيشتغل مع تيك توك وإكس وإنستجرام وثريدز ومئات المواقع التانية.</p>
   </section>
 
   <section id="result" class="card result hidden" aria-live="polite"></section>
@@ -162,6 +162,7 @@ details p{margin:8px 0;line-height:1.7}
       <li data-ok="1"><span class="dot"></span><b>تيك توك</b><em>بيشتغل</em></li>
       <li data-ok="1"><span class="dot"></span><b>إكس / تويتر</b><em>بيشتغل</em></li>
       <li data-ok="1"><span class="dot"></span><b>إنستجرام</b><em>بيشتغل</em></li>
+      <li data-ok="1"><span class="dot"></span><b>ثريدز</b><em>بيشتغل</em></li>
       <li data-ok="2"><span class="dot"></span><b>فيسبوك / ريديت / فيميو / بينترست وغيرهم</b><em>بيجرّب</em></li>
       <li data-ok="1"><span class="dot"></span><b>لينك مباشر لملف فيديو</b><em>بيشتغل</em></li>
       <li data-ok="2"><span class="dot"></span><b>أي صفحة فيها فيديو</b><em>بيحاول يلقطه</em></li>
@@ -239,6 +240,7 @@ function detect(raw) {
   if (h === 'tiktok.com' || h.endsWith('.tiktok.com') || h === 'vm.tiktok.com' || h === 'vt.tiktok.com') return { kind: 'tiktok', url: u };
   if (h === 'x.com' || h === 'twitter.com') return { kind: 'x', url: u };
   if (h === 'instagram.com') return { kind: 'instagram', url: u };
+  if (h === 'threads.com' || h === 'threads.net') return { kind: 'threads', url: u };
   if (/\.(mp4|m4v|mov|webm|mkv|mp3|m4a|aac|ogg|wav)$/i.test(u.pathname)) return { kind: 'direct', url: u };
   return { kind: 'other', url: u };
 }
@@ -489,6 +491,62 @@ async function resolveInstagram(u) {
   return { title: title.slice(0, 140), author: 'إنستجرام', items };
 }
 
+/* ============ ثريدز (قراءة الصفحة) ============ */
+async function resolveThreads(u) {
+  const target = u.toString().split('?')[0];
+  let html;
+  try { html = await fetchPage(target); }
+  catch (e) { throw new Error('ثريدز مش بيرد دلوقتي. جرّب تاني بعد شوية.'); }
+  // كود البوست: من اللينك نفسه، أو من أول لينك بوست في الصفحة (لينكات المشاركة المختصرة بتتحل لصفحة البوست)
+  let code = (target.match(/\/post\/([A-Za-z0-9_-]+)/) || [])[1] || '';
+  if (!code) {
+    const pm = html.match(/\\\/post\\\/([A-Za-z0-9_-]+)/);
+    if (pm) code = pm[1];
+  }
+  // فيديو البوست الأساسي: أقرب video_versions مش فاضي قبل كود البوست (نفس بلوك البوست، زي إنستجرام)
+  let seg = '';
+  if (code) {
+    const ci = html.indexOf('"code":"' + code + '"');
+    if (ci !== -1) {
+      const before = html.slice(Math.max(0, ci - 3000), ci);
+      const viBefore = before.lastIndexOf('"video_versions":[{');
+      if (viBefore !== -1) seg = before.slice(viBefore);
+      else {
+        const after = html.slice(ci, ci + 90000);
+        const viAfter = after.indexOf('"video_versions":[{');
+        if (viAfter !== -1) seg = after.slice(viAfter, viAfter + 90000);
+      }
+    }
+  }
+  if (!seg) {
+    const vi = html.indexOf('"video_versions":[{');
+    if (vi !== -1) seg = html.slice(vi, vi + 90000);
+  }
+  const urls = [];
+  if (seg) {
+    const end = seg.indexOf('}]');
+    const arr = end !== -1 ? seg.slice(0, end) : seg;
+    [...arr.matchAll(/"url":"(https:[^"]+?)"/g)].forEach((m) => {
+      const d = igDecode(m[1]);
+      if (urls.indexOf(d) === -1) urls.push(d);
+    });
+  }
+  if (!urls.length) {
+    if (/isn't available|page not found/i.test(html)) throw new Error('البوست ده مش موجود أو اتشال من ثريدز.');
+    if (!/"video_versions"/.test(html)) throw new Error('ثريدز رفض يفتح البوست ده (يمكن يكون خاص أو محتاج تسجيل دخول)، أو مفيهوش فيديو.');
+    throw new Error('البوست ده مفيهوش فيديو.');
+  }
+  const items = urls.slice(0, 3).map((url, i) => ({
+    url,
+    filename: safeName(`threads_${code || Date.now()}${i ? '_q' + (i + 1) : ''}.mp4`),
+    label: i === 0 ? 'الفيديو (أعلى جودة)' : `الفيديو (جودة ${i + 1})`,
+    note: 'ثريدز'
+  }));
+  const t = html.match(/<meta property="og:title" content="([^"]*)"/);
+  const title = t ? t[1].replace(/&amp;/g, '&').replace(/&#039;/g, "'").replace(/&quot;/g, '"') : '';
+  return { title: title.slice(0, 140), author: 'ثريدز', items };
+}
+
 /* ============ كوبالت (مئات المواقع) ============ */
 function cobaltErrorMessage(code) {
   const c = String(code || '');
@@ -650,6 +708,7 @@ async function resolve(raw) {
     case 'x': return resolveX(det.url);
     case 'tiktok': return resolveTikTok(det.url);
     case 'instagram': return resolveInstagram(det.url);
+    case 'threads': return resolveThreads(det.url);
     case 'direct': return resolveDirect(det.url);
     default: {
       try {
