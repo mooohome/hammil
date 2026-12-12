@@ -1574,13 +1574,20 @@ async function save(item, btn, row) {
     let fname = item.filename;
     if (extracted) fname = fname.replace(/\.[a-z0-9]+$/i, '') + '.' + extractedExt;
     // صحّح الاسم من محتوى الملف نفسه: بعض السيرفرات بتبعت M4A باسم MP3، والايفون بيبوّظ الملف لو الاسم مش مطابق المحتوى
-    if (isAudio && /\.mp3$/i.test(fname) && blob.size > 12) {
+    if (isAudio && blob.size > 12) {
       const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
-      if (head[4] === 0x66 && head[5] === 0x74 && head[6] === 0x79 && head[7] === 0x70) fname = fname.replace(/\.mp3$/i, '.m4a');
+      const isFtyp = head[4] === 0x66 && head[5] === 0x74 && head[6] === 0x79 && head[7] === 0x70;
+      const isId3 = head[0] === 0x49 && head[1] === 0x44 && head[2] === 0x33;
+      const isMp3Sync = head[0] === 0xff && (head[1] & 0xe0) === 0xe0;
+      const isRiff = head[0] === 0x52 && head[1] === 0x49 && head[2] === 0x46 && head[3] === 0x46;
+      if (isFtyp && !/\.m4a$/i.test(fname)) fname = fname.replace(/\.[a-z0-9]+$/i, '') + '.m4a';
+      else if ((isId3 || isMp3Sync) && !/\.mp3$/i.test(fname)) fname = fname.replace(/\.[a-z0-9]+$/i, '') + '.mp3';
+      else if (isRiff && !/\.wav$/i.test(fname)) fname = fname.replace(/\.[a-z0-9]+$/i, '') + '.wav';
     }
     const fext = ((fname.split('.').pop()) || '').toLowerCase();
     let type = ctype;
-    if (extracted || !type || type === 'application/octet-stream') type = EXT_MIME[fext] || 'application/octet-stream';
+    // لو السيرفر بعت نوع مش مطابق للمحتوى (تيك توك بيبعت الموسيقى كـ video/mp4)، النوع المستنتج من الامتداد بعد الفحص هو الأصح
+    if (extracted || !type || type === 'application/octet-stream' || (isAudio && EXT_MIME[fext] && type !== EXT_MIME[fext])) type = EXT_MIME[fext] || type || 'application/octet-stream';
     if (blob.type !== type) blob = new Blob([blob], { type });
 
     setHint(extracted ? 'الصوت اتجهز بصيغة ' + extractedExt.toUpperCase() + ' (بيشتغل زي MP3 عادي). شاركه على طول أو احفظه.' : 'الملف جاهز. شاركه على طول أو احفظه.', 'ok');
