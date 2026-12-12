@@ -897,6 +897,24 @@ function downloadBlob(blob, filename) {
 }
 
 
+/* ============ المشاركة ============ */
+// واتساب على الايفون بيرفض الملفات الصوتية من قائمة المشاركة، فبنبعت الصوت كمستند عادي (من غير نوع صوتي) عشان يقبله — والحفظ بيفضل بالنوع الصحيح
+async function sharePrepared(blob, name, type) {
+  if (!navigator.share) return 'unsupported';
+  const candidates = [];
+  const isAudio = /^audio\//.test(type || '');
+  if (isAudio) candidates.push({ file: new File([blob], name, { type: 'application/octet-stream' }), force: true });
+  candidates.push({ file: new File([blob], name, { type: type || 'application/octet-stream' }) });
+  // بعض الأجهزة مش بتعرف امتداد النغمة .m4r في المشاركة: جرّب نفس الملف باسم .m4a
+  if (/\.m4r$/i.test(name)) candidates.push({ file: new File([blob], name.replace(/\.m4r$/i, '.m4a'), { type: 'application/octet-stream' }), force: true });
+  for (const c of candidates) {
+    if (!c.force && navigator.canShare && !navigator.canShare({ files: [c.file] })) continue;
+    try { await navigator.share({ files: [c.file], title: c.file.name }); return 'shared'; }
+    catch (e) { if (e && e.name === 'AbortError') return 'aborted'; }
+  }
+  return 'unsupported';
+}
+
 /* ============ نغمة الايفون (M4R) ============ */
 const RING_SECONDS = 30;
 
@@ -1244,19 +1262,10 @@ async function makeRingtone(item, btn) {
 
     const segSuffix = item.ringtone.segment === 'second' ? '_30-60' : (item.ringtone.segment === 'last' ? '_last30' : (item.ringtone.segment === 'custom' ? '_custom' : '_first30'));
     const fname = safeName((item.filename || 'ringtone.m4r').replace(/\.[a-z0-9]+$/i, '') + segSuffix + '.m4r', 'ringtone.m4r');
-    const file = new File([blob], fname, { type: 'audio/mp4' });
-    if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      try {
-        await navigator.share({ files: [file], title: fname });
-        setHint('النغمة اتحفظت. من الملفات: شاركها واختار «استخدام كنغمة»، أو الإعدادات ← الأصوات ← نغمة الرنين.', 'ok');
-      } catch (e) {
-        if (e && e.name === 'AbortError') { setHint('اتلغى الحفظ.', ''); }
-        else { downloadBlob(blob, fname); setHint('النغمة اتحفظت في التنزيلات.', 'ok'); }
-      }
-    } else {
-      downloadBlob(blob, fname);
-      setHint('النغمة اتحفظت في التنزيلات.', 'ok');
-    }
+    const res = await sharePrepared(blob, fname, 'audio/mp4');
+    if (res === 'shared') setHint('النغمة اتحفظت. من الملفات: شاركها واختار «استخدام كنغمة»، أو الإعدادات ← الأصوات ← نغمة الرنين.', 'ok');
+    else if (res === 'aborted') setHint('اتلغى الحفظ.', '');
+    else { downloadBlob(blob, fname); setHint('النغمة اتحفظت في التنزيلات.', 'ok'); }
   } catch (e) {
     setHint(e && e.message ? e.message : 'النغمة ماتعملتش. جرّب تاني.', 'err');
   } finally {
@@ -1331,19 +1340,10 @@ async function makeMuted(item, btn) {
 
     const blob = new Blob(chunks, { type: mime.split(';')[0] });
     if (!blob.size) throw new Error('التسجيل طلع فاضي. جرّب تاني.');
-    const file = new File([blob], item.filename, { type: blob.type });
-    if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      try {
-        await navigator.share({ files: [file], title: item.filename });
-        setHint('اتحفظ. اختار «حفظ الفيديو» من القائمة.', 'ok');
-      } catch (e) {
-        if (e && e.name === 'AbortError') { setHint('اتلغى الحفظ.', ''); }
-        else { downloadBlob(blob, item.filename); setHint('اتحفظ في الملفات.', 'ok'); }
-      }
-    } else {
-      downloadBlob(blob, item.filename);
-      setHint('اتحفظ في التنزيلات.', 'ok');
-    }
+    const res = await sharePrepared(blob, item.filename, blob.type);
+    if (res === 'shared') setHint('اتحفظ. اختار «حفظ الفيديو» من القائمة.', 'ok');
+    else if (res === 'aborted') setHint('اتلغى الحفظ.', '');
+    else { downloadBlob(blob, item.filename); setHint('اتحفظ في الملفات.', 'ok'); }
   } catch (e) {
     try { video.remove(); } catch (_) {}
     setHint(e && e.message ? e.message : 'مش قادر أشيل الصوت من الفيديو ده.', 'err');
@@ -1425,19 +1425,10 @@ async function makeAudio(item, btn, row) {
   try {
     const blob = await audioBlobFromVideoUrl(item.audioOf, row);
     const fname = item.filename || 'audio.m4a';
-    const file = new File([blob], fname, { type: 'audio/mp4' });
-    if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      try {
-        await navigator.share({ files: [file], title: fname });
-        setHint('اتجهز بصيغة M4A (بيشتغل زي MP3 عادي). اختار «حفظ في الملفات» من القائمة.', 'ok');
-      } catch (e) {
-        if (e && e.name === 'AbortError') { setHint('اتلغى الحفظ.', ''); }
-        else { downloadBlob(blob, fname); setHint('اتحفظ في الملفات.', 'ok'); }
-      }
-    } else {
-      downloadBlob(blob, fname);
-      setHint('اتحفظ في التنزيلات.', 'ok');
-    }
+    const res = await sharePrepared(blob, fname, 'audio/mp4');
+    if (res === 'shared') setHint('اتجهز بصيغة M4A (بيشتغل زي MP3 عادي). اختار «حفظ في الملفات» من القائمة.', 'ok');
+    else if (res === 'aborted') setHint('اتلغى الحفظ.', '');
+    else { downloadBlob(blob, fname); setHint('اتحفظ في الملفات.', 'ok'); }
   } catch (e) {
     setHint(e && e.message ? e.message : 'الصوت ماتطلّعش. جرّب تاني.', 'err');
   } finally {
@@ -1507,19 +1498,10 @@ async function save(item, btn, row) {
     if (extracted || !type || type === 'application/octet-stream') type = EXT_MIME[fext] || 'application/octet-stream';
     if (blob.type !== type) blob = new Blob([blob], { type });
 
-    const file = new File([blob], fname, { type });
-    if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      try {
-        await navigator.share({ files: [file], title: fname });
-        setHint(extracted ? 'اتجهز بصيغة M4A (بيشتغل زي MP3 عادي). اختار «حفظ في الملفات» من القائمة.' : 'تم. اختار «حفظ الفيديو» أو «حفظ في الملفات» من القائمة.', 'ok');
-      } catch (e) {
-        if (e && e.name === 'AbortError') { setHint('اتلغى الحفظ.', ''); }
-        else { downloadBlob(blob, fname); setHint('اتحفظ في الملفات.', 'ok'); }
-      }
-    } else {
-      downloadBlob(blob, fname);
-      setHint('اتحفظ في التنزيلات.', 'ok');
-    }
+    const res = await sharePrepared(blob, fname, type);
+    if (res === 'shared') setHint(extracted ? 'اتجهز بصيغة M4A (بيشتغل زي MP3 عادي). اختار «حفظ في الملفات» من القائمة.' : 'تم. اختار «حفظ الفيديو» أو «حفظ في الملفات» من القائمة.', 'ok');
+    else if (res === 'aborted') setHint('اتلغى الحفظ.', '');
+    else { downloadBlob(blob, fname); setHint('اتحفظ في التنزيلات.', 'ok'); }
   } catch (e) {
     setHint('مش قادر أسحب الملف مباشرة. فتحته في تاب جديد: دوس زر المشاركة ← حفظ في الملفات.', '');
     window.open(item.url, '_blank', 'noopener');
