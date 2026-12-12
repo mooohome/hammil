@@ -1429,6 +1429,11 @@ async function save(item, btn, row) {
 
     let fname = item.filename;
     if (extracted) fname = fname.replace(/\.[a-z0-9]+$/i, '') + '.m4a';
+    // صحّح الاسم من محتوى الملف نفسه: بعض السيرفرات بتبعت M4A باسم MP3، والايفون بيبوّظ الملف لو الاسم مش مطابق المحتوى
+    if (isAudio && /\.mp3$/i.test(fname) && blob.size > 12) {
+      const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+      if (head[4] === 0x66 && head[5] === 0x74 && head[6] === 0x79 && head[7] === 0x70) fname = fname.replace(/\.mp3$/i, '.m4a');
+    }
     const fext = ((fname.split('.').pop()) || '').toLowerCase();
     let type = ctype;
     if (extracted || !type || type === 'application/octet-stream') type = EXT_MIME[fext] || 'application/octet-stream';
