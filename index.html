@@ -1452,7 +1452,7 @@ async function makeAudio(item, btn, row) {
     const atype = ra.ext === 'wav' ? 'audio/wav' : 'audio/mp4';
     const fname = (item.filename || 'audio.m4a').replace(/\.m4a$/i, '.' + ra.ext);
     const res = await sharePrepared(blob, fname, atype);
-    if (res === 'shared') setHint('اتجهز بصيغة ' + ra.ext.toUpperCase() + ' (بيشتغل زي MP3 عادي). اختار «حفظ في الملفات» من القائمة.', 'ok');
+    if (res === 'shared') setHint('اتجهز بصيغة ' + ra.ext.toUpperCase() + ' (بيشتغل زي MP3 عادي). اختار «حفظ في الملفات» من القائمة.' + (IS_IOS ? ' ' + HINT_IOS_AUDIO_WA : ''), 'ok');
     else if (res === 'aborted') setHint('اتلغى الحفظ.', '');
     else { downloadBlob(blob, fname); setHint('اتحفظ في الملفات.', 'ok'); }
   } catch (e) {
@@ -1464,6 +1464,8 @@ async function makeAudio(item, btn, row) {
 }
 
 /* ============ الحفظ ============ */
+const IS_IOS = /iP(hone|ad|od)/.test(navigator.userAgent || '');
+const HINT_IOS_AUDIO_WA = 'واتساب مش بيقبل الصوت من سفاري — احفظه في الملفات وابعته من تطبيق الملفات.';
 const EXT_MIME = { mp3: 'audio/mpeg', m4a: 'audio/mp4', m4r: 'audio/mp4', aac: 'audio/aac', ogg: 'audio/ogg', wav: 'audio/wav', mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', mkv: 'video/x-matroska', jpg: 'image/jpeg', png: 'image/png' };
 
 async function save(item, btn, row) {
@@ -1541,7 +1543,11 @@ async function save(item, btn, row) {
     if (blob.type !== type) blob = new Blob([blob], { type });
 
     const res = await sharePrepared(blob, fname, type);
-    if (res === 'shared') setHint(extracted ? 'اتجهز بصيغة ' + extractedExt.toUpperCase() + ' (بيشتغل زي MP3 عادي). اختار «حفظ في الملفات» من القائمة.' : 'تم. اختار «حفظ الفيديو» أو «حفظ في الملفات» من القائمة.', 'ok');
+    if (res === 'shared') {
+      let m = extracted ? 'اتجهز بصيغة ' + extractedExt.toUpperCase() + ' (بيشتغل زي MP3 عادي). اختار «حفظ في الملفات» من القائمة.' : 'تم. اختار «حفظ الفيديو» أو «حفظ في الملفات» من القائمة.';
+      if (IS_IOS && (isAudio || extracted)) m += ' ' + HINT_IOS_AUDIO_WA;
+      setHint(m, 'ok');
+    }
     else if (res === 'aborted') setHint('اتلغى الحفظ.', '');
     else { downloadBlob(blob, fname); setHint('اتحفظ في التنزيلات.', 'ok'); }
   } catch (e) {
