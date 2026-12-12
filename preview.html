@@ -154,7 +154,7 @@ details p{margin:8px 0;line-height:1.7}
       <button id="pasteBtn" class="ghost" type="button" aria-label="الصق من الحافظة">الصق</button>
     </div>
     <button id="goBtn" class="primary" type="button">هات الفيديو</button>
-    <p id="hint" class="hint" role="status" aria-live="polite">بيشتغل مع تيك توك وإكس وإنستجرام ومئات المواقع التانية.</p>
+    <p id="hint" class="hint" role="status" aria-live="polite">بيشتغل مع تيك توك وإكس وإنستجرام وثريدز ومئات المواقع التانية.</p>
   </section>
 
   <section id="result" class="card result hidden" aria-live="polite"></section>
@@ -165,6 +165,7 @@ details p{margin:8px 0;line-height:1.7}
       <li data-ok="1"><span class="dot"></span><b>تيك توك</b><em>بيشتغل</em></li>
       <li data-ok="1"><span class="dot"></span><b>إكس / تويتر</b><em>بيشتغل</em></li>
       <li data-ok="1"><span class="dot"></span><b>إنستجرام</b><em>بيشتغل</em></li>
+      <li data-ok="1"><span class="dot"></span><b>ثريدز</b><em>بيشتغل</em></li>
       <li data-ok="2"><span class="dot"></span><b>فيسبوك / ريديت / فيميو / بينترست وغيرهم</b><em>بيجرّب</em></li>
       <li data-ok="1"><span class="dot"></span><b>لينك مباشر لملف فيديو</b><em>بيشتغل</em></li>
       <li data-ok="2"><span class="dot"></span><b>أي صفحة فيها فيديو</b><em>بيحاول يلقطه</em></li>
@@ -242,6 +243,7 @@ function detect(raw) {
   if (h === 'tiktok.com' || h.endsWith('.tiktok.com') || h === 'vm.tiktok.com' || h === 'vt.tiktok.com') return { kind: 'tiktok', url: u };
   if (h === 'x.com' || h === 'twitter.com') return { kind: 'x', url: u };
   if (h === 'instagram.com') return { kind: 'instagram', url: u };
+  if (h === 'threads.com' || h === 'threads.net') return { kind: 'threads', url: u };
   if (/\.(mp4|m4v|mov|webm|mkv|mp3|m4a|aac|ogg|wav)$/i.test(u.pathname)) return { kind: 'direct', url: u };
   return { kind: 'other', url: u };
 }
@@ -365,7 +367,8 @@ async function tikwmLookup(u) {
       url: audio,
       filename: safeName(`tiktok_${x.id || Date.now()}.mp3`),
       label: 'الصوت بس (MP3)',
-      note: 'من غير فيديو'
+      note: 'من غير فيديو',
+      cobaltSrc: u.toString()
     });
     const audioDur = (x.music_info && x.music_info.duration) || x.duration || 0;
     const vidUrl = sd || hd;
@@ -492,6 +495,62 @@ async function resolveInstagram(u) {
   return { title: title.slice(0, 140), author: 'إنستجرام', items };
 }
 
+/* ============ ثريدز (قراءة الصفحة) ============ */
+async function resolveThreads(u) {
+  const target = u.toString().split('?')[0];
+  let html;
+  try { html = await fetchPage(target); }
+  catch (e) { throw new Error('ثريدز مش بيرد دلوقتي. جرّب تاني بعد شوية.'); }
+  // كود البوست: من اللينك نفسه، أو من أول لينك بوست في الصفحة (لينكات المشاركة المختصرة بتتحل لصفحة البوست)
+  let code = (target.match(/\/post\/([A-Za-z0-9_-]+)/) || [])[1] || '';
+  if (!code) {
+    const pm = html.match(/\\\/post\\\/([A-Za-z0-9_-]+)/);
+    if (pm) code = pm[1];
+  }
+  // فيديو البوست الأساسي: أقرب video_versions مش فاضي قبل كود البوست (نفس بلوك البوست، زي إنستجرام)
+  let seg = '';
+  if (code) {
+    const ci = html.indexOf('"code":"' + code + '"');
+    if (ci !== -1) {
+      const before = html.slice(Math.max(0, ci - 3000), ci);
+      const viBefore = before.lastIndexOf('"video_versions":[{');
+      if (viBefore !== -1) seg = before.slice(viBefore);
+      else {
+        const after = html.slice(ci, ci + 90000);
+        const viAfter = after.indexOf('"video_versions":[{');
+        if (viAfter !== -1) seg = after.slice(viAfter, viAfter + 90000);
+      }
+    }
+  }
+  if (!seg) {
+    const vi = html.indexOf('"video_versions":[{');
+    if (vi !== -1) seg = html.slice(vi, vi + 90000);
+  }
+  const urls = [];
+  if (seg) {
+    const end = seg.indexOf('}]');
+    const arr = end !== -1 ? seg.slice(0, end) : seg;
+    [...arr.matchAll(/"url":"(https:[^"]+?)"/g)].forEach((m) => {
+      const d = igDecode(m[1]);
+      if (urls.indexOf(d) === -1) urls.push(d);
+    });
+  }
+  if (!urls.length) {
+    if (/isn't available|page not found/i.test(html)) throw new Error('البوست ده مش موجود أو اتشال من ثريدز.');
+    if (!/"video_versions"/.test(html)) throw new Error('ثريدز رفض يفتح البوست ده (يمكن يكون خاص أو محتاج تسجيل دخول)، أو مفيهوش فيديو.');
+    throw new Error('البوست ده مفيهوش فيديو.');
+  }
+  const items = urls.slice(0, 3).map((url, i) => ({
+    url,
+    filename: safeName(`threads_${code || Date.now()}${i ? '_q' + (i + 1) : ''}.mp4`),
+    label: i === 0 ? 'الفيديو (أعلى جودة)' : `الفيديو (جودة ${i + 1})`,
+    note: 'ثريدز'
+  }));
+  const t = html.match(/<meta property="og:title" content="([^"]*)"/);
+  const title = t ? t[1].replace(/&amp;/g, '&').replace(/&#039;/g, "'").replace(/&quot;/g, '"') : '';
+  return { title: title.slice(0, 140), author: 'ثريدز', items };
+}
+
 /* ============ كوبالت (مئات المواقع) ============ */
 function cobaltErrorMessage(code) {
   const c = String(code || '');
@@ -535,7 +594,8 @@ async function resolveCobalt(u, opts) {
           url: d.url,
           filename: safeName(d.filename, audioOnly ? 'audio.mp3' : 'video.mp4'),
           label: audioOnly ? 'الصوت بس (MP3)' : 'الفيديو (' + (QLABEL[quality] || quality) + ')',
-          note: d.status === 'tunnel' ? 'بيمر من السيرفر' : 'لينك مباشر'
+          note: d.status === 'tunnel' ? 'بيمر من السيرفر' : 'لينك مباشر',
+          cobaltSrc: u.toString()
         });
       } else if (d.status === 'picker' && Array.isArray(d.picker)) {
         d.picker.forEach((p, i) => items.push({
@@ -544,7 +604,7 @@ async function resolveCobalt(u, opts) {
           label: p.type === 'photo' ? `صورة ${i + 1}` : `فيديو ${i + 1}`,
           note: ''
         }));
-        if (d.audio) items.push({ url: d.audio, filename: safeName(d.audioFilename, 'audio.mp3'), label: 'الصوت بس (MP3)', note: 'من غير فيديو' });
+        if (d.audio) items.push({ url: d.audio, filename: safeName(d.audioFilename, 'audio.mp3'), label: 'الصوت بس (MP3)', note: 'من غير فيديو', cobaltSrc: u.toString() });
       } else if (d.status === 'local-processing' && Array.isArray(d.tunnel)) {
         items.push({ url: d.tunnel[0], filename: safeName(d.output?.filename, 'video.mp4'), label: 'الفيديو', note: 'بيمر من السيرفر' });
       }
@@ -653,6 +713,7 @@ async function resolve(raw) {
     case 'x': return resolveX(det.url);
     case 'tiktok': return resolveTikTok(det.url);
     case 'instagram': return resolveInstagram(det.url);
+    case 'threads': return resolveThreads(det.url);
     case 'direct': return resolveDirect(det.url);
     default: {
       try {
@@ -1320,7 +1381,35 @@ async function makeMuted(item, btn) {
   }
 }
 
+/* ============ استخراج الصوت من نفق الفيديو ============ */
+// لما السيرفر ميردّش بالصوت (نفق فاضي أو الشبكة حاجبة اللينك المباشر): نحمّل الفيديو من النفق الشغّال ونطلّع الصوت منه M4A
+async function extractAudioFromVideo(src, row) {
+  const d = await resolveCobalt(new URL(src), { quality: '360' });
+  const v = (d.items || []).find((i) => i.url);
+  if (!v) throw new Error('مش قادر أوصل للفيديو عشان أطلّع الصوت منه.');
+  setHint('بنحمّل الفيديو عشان نطلّع الصوت…', '');
+  const buf = await fetchArrayBufferWithProgress(v.url, (p) => showProgress(row, p));
+  if (!buf || !buf.byteLength) throw new Error('الفيديو مردّش هو كمان. جرّب تاني.');
+  const AC = window.AudioContext || window.webkitAudioContext;
+  const ctx = new AC();
+  try {
+    let decoded = null;
+    try { decoded = await ctx.decodeAudioData(buf.slice(0)); } catch (e) {}
+    if (!decoded) throw new Error('المتصفح ده مش بيقدر يطلّع الصوت من الفيديو ده.');
+    setHint('بنحوّل الصوت…', '');
+    let out = await encodeAacWebCodecs(decoded);
+    if (!out) {
+      setHint('بنسجّل الصوت (هياخد ' + Math.round(decoded.duration) + ' ثانية)…', '');
+      out = await encodeAacMediaRecorder(ctx, decoded, (p) => setHint('بنسجّل الصوت… ' + Math.round(p) + '٪', ''));
+    }
+    if (!out || !out.size) throw new Error('المتصفح ده مش بيقدر يعمل ملف صوت. جرّب من متصفح تاني.');
+    return out;
+  } finally { try { ctx.close(); } catch (e) {} }
+}
+
 /* ============ الحفظ ============ */
+const EXT_MIME = { mp3: 'audio/mpeg', m4a: 'audio/mp4', m4r: 'audio/mp4', aac: 'audio/aac', ogg: 'audio/ogg', wav: 'audio/wav', mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', mkv: 'video/x-matroska', jpg: 'image/jpeg', png: 'image/png' };
+
 async function save(item, btn, row) {
   if (item.hls) { window.open(item.url, '_blank', 'noopener'); return; }
   if (item.ringtone && !item.demo) { makeRingtone(item, btn); return; }
@@ -1330,30 +1419,51 @@ async function save(item, btn, row) {
   btn.disabled = true;
   btn.textContent = 'بيحمّل…';
   setHint('بنحمّل الملف…', '');
+  const ext = ((item.filename || '').split('.').pop() || '').toLowerCase();
+  const isAudio = /^(mp3|m4a|aac|ogg|wav)$/.test(ext);
   try {
-    const resp = await fetch(item.url, { mode: 'cors' });
-    if (!resp.ok) throw new Error('http ' + resp.status);
-    const total = Number(resp.headers.get('content-length') || 0);
-    const type = resp.headers.get('content-type') || 'video/mp4';
-    let blob;
-    if (resp.body && resp.body.getReader) {
-      const reader = resp.body.getReader();
-      const chunks = [];
-      let got = 0;
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-        got += value.length;
-        showProgress(row, total ? (got / total) * 100 : Math.min(95, got / 400000));
+    let blob = null, ctype = '';
+    try {
+      const resp = await fetch(item.url, { mode: 'cors' });
+      if (!resp.ok) throw new Error('http ' + resp.status);
+      const total = Number(resp.headers.get('content-length') || 0);
+      ctype = resp.headers.get('content-type') || '';
+      if (resp.body && resp.body.getReader) {
+        const reader = resp.body.getReader();
+        const chunks = [];
+        let got = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          got += value.length;
+          showProgress(row, total ? (got / total) * 100 : Math.min(95, got / 400000));
+        }
+        blob = new Blob(chunks);
+      } else {
+        blob = await resp.blob();
       }
-      blob = new Blob(chunks, { type });
-    } else {
-      blob = await resp.blob();
-    }
+    } catch (e) { blob = null; }
     showProgress(row, 100);
-    setHint('الملف جاهز. شاركه على طول أو احفظه.', 'ok');
-    showPreparedActions(btn, blob, item.filename, blob.type || 'video/mp4', /\.mp3$/i.test(item.filename || '') ? 'audio' : 'video');
+
+    // السيرفر مردّش بصوت (نفق فاضي) أو الشبكة حاجبة اللينك: طلّع الصوت من نفق الفيديو
+    let extracted = false;
+    if ((!blob || !blob.size) && isAudio && item.cobaltSrc) {
+      setHint('اللينك المباشر مردّش، بنطلّع الصوت من الفيديو…', '');
+      blob = await extractAudioFromVideo(item.cobaltSrc, row);
+      extracted = true;
+    }
+    if (!blob || !blob.size) throw new Error('empty');
+
+    let fname = item.filename;
+    if (extracted) fname = fname.replace(/\.[a-z0-9]+$/i, '') + '.m4a';
+    const fext = ((fname.split('.').pop()) || '').toLowerCase();
+    let type = ctype;
+    if (extracted || !type || type === 'application/octet-stream') type = EXT_MIME[fext] || 'application/octet-stream';
+    if (blob.type !== type) blob = new Blob([blob], { type });
+
+    setHint(extracted ? 'الصوت اتجهز بصيغة M4A (بيشتغل زي MP3 عادي). شاركه على طول أو احفظه.' : 'الملف جاهز. شاركه على طول أو احفظه.', 'ok');
+    showPreparedActions(btn, blob, fname, type, isAudio || extracted ? 'audio' : 'video');
   } catch (e) {
     setHint('مش قادر أسحب الملف مباشرة. فتحته في تاب جديد: دوس زر المشاركة ← حفظ في الملفات.', '');
     window.open(item.url, '_blank', 'noopener');
