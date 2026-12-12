@@ -273,7 +273,7 @@ async function resolveX(u) {
     label: `صورة ${i + 1}`,
     note: p.width && p.height ? `${p.width}×${p.height}` : ''
   }));
-  return { title: (d.tweet.text || '').slice(0, 140), author: '@' + (d.tweet.author?.screen_name || ''), items };
+  return { title: (d.tweet.text || '').slice(0, 140), author: '@' + (d.tweet.author?.screen_name || ''), items: withAudioOptions(items) };
 }
 
 /* ============ تيك توك ============ */
@@ -492,7 +492,7 @@ async function resolveInstagram(u) {
   if (!items.length) throw new Error(igReadError(html));
   const t = html.match(/<meta property="og:title" content="([^"]*)"/);
   const title = t ? t[1].replace(/&amp;/g, '&').replace(/&#039;/g, "'").replace(/&quot;/g, '"') : '';
-  return { title: title.slice(0, 140), author: 'إنستجرام', items };
+  return { title: title.slice(0, 140), author: 'إنستجرام', items: withAudioOptions(items) };
 }
 
 /* ============ ثريدز (قراءة الصفحة) ============ */
@@ -548,7 +548,7 @@ async function resolveThreads(u) {
   }));
   const t = html.match(/<meta property="og:title" content="([^"]*)"/);
   const title = t ? t[1].replace(/&amp;/g, '&').replace(/&#039;/g, "'").replace(/&quot;/g, '"') : '';
-  return { title: title.slice(0, 140), author: 'ثريدز', items };
+  return { title: title.slice(0, 140), author: 'ثريدز', items: withAudioOptions(items) };
 }
 
 /* ============ كوبالت (مئات المواقع) ============ */
@@ -701,7 +701,7 @@ function resolvePage(u, html) {
   }
   if (!items.length) throw new Error('ملقتش فيديو في الصفحة دي.');
   const t = html.match(/<title[^>]*>([^<]*)<\/title>/i);
-  return { title: (t ? t[1].trim() : '').slice(0, 140), author: u.hostname, items };
+  return { title: (t ? t[1].trim() : '').slice(0, 140), author: u.hostname, items: withAudioOptions(items) };
 }
 
 /* ============ التوزيع ============ */
@@ -1388,11 +1388,20 @@ async function extractAudioFromVideo(src, row) {
   const v = (d.items || []).find((i) => i.url);
   if (!v) throw new Error('مش قادر أوصل للفيديو عشان أطلّع الصوت منه.');
   setHint('بنحمّل الفيديو عشان نطلّع الصوت…', '');
-  const buf = await fetchArrayBufferWithProgress(v.url, (p) => showProgress(row, p));
-  if (!buf || !buf.byteLength) throw new Error('الفيديو مردّش هو كمان. جرّب تاني.');
+  return audioBlobFromVideoUrl(v.url, row);
+}
+
+/* ============ الصوت من أي فيديو ============ */
+// بيحمّل الفيديو ويطلّع صوته M4A على الجهاز نفسه — الأساس لخيار «صوت بس» في ثريدز وإنستجرام وإكس وأي صفحة
+async function audioBlobFromVideoUrl(url, row) {
+  const buf = await fetchArrayBufferWithProgress(url, (p) => showProgress(row, p));
+  if (!buf || !buf.byteLength) throw new Error('الفيديو مردّش. جرّب تاني.');
   const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) throw new Error('المتصفح ده مش بيدعم استخراج الصوت.');
   const ctx = new AC();
   try {
+    // من غير ضغطة حديثة resume() ممكن يعلّق — نديله مهلة ونكمّل
+    if (ctx.state === 'suspended') { try { await Promise.race([ctx.resume(), new Promise((r) => setTimeout(r, 1500))]); } catch (e) {} }
     let decoded = null;
     try { decoded = await ctx.decodeAudioData(buf.slice(0)); } catch (e) {}
     if (!decoded) throw new Error('المتصفح ده مش بيقدر يطلّع الصوت من الفيديو ده.');
@@ -1407,6 +1416,53 @@ async function extractAudioFromVideo(src, row) {
   } finally { try { ctx.close(); } catch (e) {} }
 }
 
+// بيضيف «صوت بس» ونغمات الايفون لكل فيديو من نتايج قراءة الصفحات (ثريدز، إنستجرام، إكس، وأي صفحة)
+function withAudioOptions(items) {
+  const out = [];
+  items.forEach((i) => {
+    out.push(i);
+    if (i.url && !i.hls && !i.ringtone && !i.audioOf && /\.(mp4|m4v|mov|webm|mkv)$/i.test(i.filename || '')) {
+      const base = (i.filename || 'video.mp4').replace(/\.[a-z0-9]+$/i, '');
+      out.push({
+        audioOf: i.url,
+        filename: safeName(base + '_audio.m4a'),
+        label: 'الصوت بس (M4A)',
+        note: 'بيتطلّع من الفيديو على الجهاز',
+        demo: i.demo
+      });
+      [['first', 'أول 30 ثانية'], ['second', 'تاني 30 ثانية'], ['last', 'آخر 30 ثانية'], ['custom', 'من اختيارك']].forEach(([seg, segLabel]) => {
+        out.push({
+          ringtone: { audioUrl: i.url, segment: seg, duration: 0, videoDuration: 0 },
+          filename: safeName(base + '_ringtone.m4r'),
+          label: 'نغمة ايفون (' + segLabel + ')',
+          note: seg === 'custom' ? 'حدد البداية والنهاية بالثواني' : 'M4R جاهزة للنغمات',
+          demo: i.demo
+        });
+      });
+    }
+  });
+  return out;
+}
+
+/* ============ صوت بس من فيديو (ثريدز/إنستجرام/إكس/صفحات) ============ */
+async function makeAudio(item, btn, row) {
+  const old = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = 'بيتجهّز…';
+  setHint('بنطلّع الصوت من الفيديو…', '');
+  try {
+    const blob = await audioBlobFromVideoUrl(item.audioOf, row);
+    const fname = item.filename || 'audio.m4a';
+    setHint('الصوت اتجهز بصيغة M4A (بيشتغل زي MP3 عادي). شاركه على طول أو احفظه.', 'ok');
+    showPreparedActions(btn, blob, fname, 'audio/mp4', 'audio');
+  } catch (e) {
+    setHint(e && e.message ? e.message : 'الصوت ماتطلّعش. جرّب تاني.', 'err');
+  } finally {
+    btn.disabled = false;
+    btn.textContent = old;
+  }
+}
+
 /* ============ الحفظ ============ */
 const EXT_MIME = { mp3: 'audio/mpeg', m4a: 'audio/mp4', m4r: 'audio/mp4', aac: 'audio/aac', ogg: 'audio/ogg', wav: 'audio/wav', mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm', mkv: 'video/x-matroska', jpg: 'image/jpeg', png: 'image/png' };
 
@@ -1414,6 +1470,7 @@ async function save(item, btn, row) {
   if (item.hls) { window.open(item.url, '_blank', 'noopener'); return; }
   if (item.ringtone && !item.demo) { makeRingtone(item, btn); return; }
   if (item.mutedOf && !item.demo) { makeMuted(item, btn); return; }
+  if (item.audioOf && !item.demo) { makeAudio(item, btn, row); return; }
   if (item.demo) { setHint('ده عرض للشكل بس. حط لينك حقيقي وجرب.', ''); return; }
   const old = btn.textContent;
   btn.disabled = true;
