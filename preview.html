@@ -1409,14 +1409,38 @@ async function audioBlobFromVideoUrl(url, row) {
     try { decoded = await ctx.decodeAudioData(buf.slice(0)); } catch (e) {}
     if (!decoded) throw new Error('المتصفح ده مش بيقدر يطلّع الصوت من الفيديو ده.');
     setHint('بنحوّل الصوت…', '');
-    let out = await encodeAacWebCodecs(decoded);
-    if (!out) {
-      setHint('بنسجّل الصوت (هياخد ' + Math.round(decoded.duration) + ' ثانية)…', '');
-      out = await encodeAacMediaRecorder(ctx, decoded, (p) => setHint('بنسجّل الصوت… ' + Math.round(p) + '٪', ''));
-    }
-    if (!out || !out.size) throw new Error('المتصفح ده مش بيقدر يعمل ملف صوت. جرّب من متصفح تاني.');
-    return out;
+    // MediaRecorder بيطلّع MP4 مجزّأ مش بيشتغل في معاينة الايفون — AAC من WebCodecs لو موجود، وإلا WAV (بيشتغل في كل حتة)
+    const out = await encodeAacWebCodecs(decoded);
+    if (out && out.size) return { blob: out, ext: 'm4a' };
+    return { blob: encodeWav(decoded), ext: 'wav' };
   } finally { try { ctx.close(); } catch (e) {} }
+}
+
+// PCM WAV من الصوت المفكوك — صيغة مضمونة بتشتغل في معاينة الايفون والملفات وواتساب
+function encodeWav(buf) {
+  const numCh = Math.min(2, buf.numberOfChannels);
+  const rate = buf.sampleRate;
+  const len = buf.length;
+  const dataSize = len * numCh * 2;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const v = new DataView(buffer);
+  const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+  writeStr(0, 'RIFF'); v.setUint32(4, 36 + dataSize, true); writeStr(8, 'WAVE');
+  writeStr(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+  v.setUint16(22, numCh, true); v.setUint32(24, rate, true);
+  v.setUint32(28, rate * numCh * 2, true); v.setUint16(32, numCh * 2, true); v.setUint16(34, 16, true);
+  writeStr(36, 'data'); v.setUint32(40, dataSize, true);
+  const chans = [];
+  for (let c = 0; c < numCh; c++) chans.push(buf.getChannelData(c));
+  let off = 44;
+  for (let i = 0; i < len; i++) {
+    for (let c = 0; c < numCh; c++) {
+      const s = Math.max(-1, Math.min(1, chans[c][i]));
+      v.setInt16(off, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+      off += 2;
+    }
+  }
+  return new Blob([buffer], { type: 'audio/wav' });
 }
 
 // بيضيف «صوت بس» ونغمات الايفون لكل فيديو من نتايج قراءة الصفحات (ثريدز، إنستجرام، إكس، وأي صفحة)
@@ -1429,7 +1453,7 @@ function withAudioOptions(items) {
       out.push({
         audioOf: i.url,
         filename: safeName(base + '_audio.m4a'),
-        label: 'الصوت بس (M4A)',
+        label: 'الصوت بس',
         note: 'بيتطلّع من الفيديو على الجهاز',
         demo: i.demo
       });
@@ -1454,10 +1478,12 @@ async function makeAudio(item, btn, row) {
   btn.textContent = 'بيتجهّز…';
   setHint('بنطلّع الصوت من الفيديو…', '');
   try {
-    const blob = await audioBlobFromVideoUrl(item.audioOf, row);
-    const fname = item.filename || 'audio.m4a';
-    setHint('الصوت اتجهز بصيغة M4A (بيشتغل زي MP3 عادي). شاركه على طول أو احفظه.', 'ok');
-    showPreparedActions(btn, blob, fname, 'audio/mp4', 'audio');
+    const ra = await audioBlobFromVideoUrl(item.audioOf, row);
+    const blob = ra.blob;
+    const atype = ra.ext === 'wav' ? 'audio/wav' : 'audio/mp4';
+    const fname = (item.filename || 'audio.m4a').replace(/\.m4a$/i, '.' + ra.ext);
+    setHint('الصوت اتجهز بصيغة ' + ra.ext.toUpperCase() + ' (بيشتغل زي MP3 عادي). شاركه على طول أو احفظه.', 'ok');
+    showPreparedActions(btn, blob, fname, atype, 'audio');
   } catch (e) {
     setHint(e && e.message ? e.message : 'الصوت ماتطلّعش. جرّب تاني.', 'err');
   } finally {
@@ -1506,17 +1532,33 @@ async function save(item, btn, row) {
     } catch (e) { blob = null; }
     showProgress(row, 100);
 
+    // بعض الأنفاق بترجع ستريم خام باسم mp3 مش بيتفك على الايفون: اتأكد إن الصوت بيتفك فعلاً
+    if (blob && blob.size && isAudio && item.cobaltSrc) {
+      const ACv = window.AudioContext || window.webkitAudioContext;
+      if (ACv) {
+        let vctx = null, okAudio = true;
+        try {
+          vctx = new ACv();
+          await vctx.decodeAudioData(await blob.arrayBuffer());
+        } catch (e) { okAudio = false; }
+        try { if (vctx) vctx.close(); } catch (e) {}
+        if (!okAudio) blob = null;
+      }
+    }
+
     // السيرفر مردّش بصوت (نفق فاضي) أو الشبكة حاجبة اللينك: طلّع الصوت من نفق الفيديو
-    let extracted = false;
+    let extracted = false, extractedExt = 'm4a';
     if ((!blob || !blob.size) && isAudio && item.cobaltSrc) {
       setHint('اللينك المباشر مردّش، بنطلّع الصوت من الفيديو…', '');
-      blob = await extractAudioFromVideo(item.cobaltSrc, row);
+      const ex = await extractAudioFromVideo(item.cobaltSrc, row);
+      blob = ex.blob;
+      extractedExt = ex.ext;
       extracted = true;
     }
     if (!blob || !blob.size) throw new Error('empty');
 
     let fname = item.filename;
-    if (extracted) fname = fname.replace(/\.[a-z0-9]+$/i, '') + '.m4a';
+    if (extracted) fname = fname.replace(/\.[a-z0-9]+$/i, '') + '.' + extractedExt;
     // صحّح الاسم من محتوى الملف نفسه: بعض السيرفرات بتبعت M4A باسم MP3، والايفون بيبوّظ الملف لو الاسم مش مطابق المحتوى
     if (isAudio && /\.mp3$/i.test(fname) && blob.size > 12) {
       const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
@@ -1527,7 +1569,7 @@ async function save(item, btn, row) {
     if (extracted || !type || type === 'application/octet-stream') type = EXT_MIME[fext] || 'application/octet-stream';
     if (blob.type !== type) blob = new Blob([blob], { type });
 
-    setHint(extracted ? 'الصوت اتجهز بصيغة M4A (بيشتغل زي MP3 عادي). شاركه على طول أو احفظه.' : 'الملف جاهز. شاركه على طول أو احفظه.', 'ok');
+    setHint(extracted ? 'الصوت اتجهز بصيغة ' + extractedExt.toUpperCase() + ' (بيشتغل زي MP3 عادي). شاركه على طول أو احفظه.' : 'الملف جاهز. شاركه على طول أو احفظه.', 'ok');
     showPreparedActions(btn, blob, fname, type, isAudio || extracted ? 'audio' : 'video');
   } catch (e) {
     setHint('مش قادر أسحب الملف مباشرة. فتحته في تاب جديد: دوس زر المشاركة ← حفظ في الملفات.', '');
