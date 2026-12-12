@@ -186,6 +186,7 @@ details p{margin:8px 0;line-height:1.7}
 
 /* ============ الإعدادات ============ */
 const COBALT = [
+  'https://co.otomir23.me',
   'https://cobaltapi.cjs.nz'
 ];
 const FXTWITTER = 'https://api.fxtwitter.com';
@@ -308,10 +309,9 @@ async function resolveTikTok(u) {
   try {
     return await tikwmLookup(target);
   } catch (e) {
-    if (!short) throw e;
-    /* محاولة أخيرة للينكات المختصرة: السيرفر الاحتياطي بيحلّها بنفسه */
+    /* احتياطي لأي لينك تيك توك: كوبالت بيحل حتى اللينكات المختصرة بنفسه */
     try {
-      return await resolveCobalt(u, {});
+      return await resolveCobalt(target, {});
     } catch (e2) {
       throw e;
     }
@@ -320,8 +320,18 @@ async function resolveTikTok(u) {
 
 async function tikwmLookup(u) {
   const api = `${TIKWM}?url=${encodeURIComponent(u.toString())}&hd=1`;
-  const r = await withTimeout(fetch(api), 25000, 'تيك توك مش بيرد. جرّب تاني.');
-  if (!r.ok) throw new Error('تيك توك مش بيرد على اللينك ده.');
+  /* tikwm بيقع ساعات، فبنحاول تلات مرات قبل ما نستسلم */
+  let r = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      r = await withTimeout(fetch(api), 25000, 'تيك توك مش بيرد. جرّب تاني.');
+      if (r.ok) break;
+    } catch (e) {
+      if (attempt === 2) throw e;
+    }
+    if (attempt < 2) await new Promise(res => setTimeout(res, 1200));
+  }
+  if (!r || !r.ok) throw new Error('تيك توك مش بيرد على اللينك ده.');
   const d = await r.json();
   if (d.code !== 0 || !d.data) {
     throw new Error('تيك توك مش راضي يدّي الفيديو ده (يمكن مقفول أو محتاج تسجيل دخول).');
